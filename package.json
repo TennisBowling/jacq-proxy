@@ -1,0 +1,13 @@
+{
+  "name": "jacq-proxy",
+  "version": "1.0.0",
+  "description": "OpenAI-compatible Responses and Chat Completions proxy for the Relace Jacq agent protocol",
+  "main": "index.mjs",
+  "type": "module",
+  "scripts": {
+    "start": "node index.mjs"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}
