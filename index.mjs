@@ -7,6 +7,7 @@
  * Features:
  * - Full OpenAI /v1/responses (Responses API) & /v1/chat/completions support
  * - Stateful conversation continuation via message prefix matching (no redundant threads)
+ * - Preserved reasoning & thinking trace support across multi-turn agent conversations
  * - Tool definition & execution pass-through for agentic callers
  * - Reasoning effort / thinking controls (low, medium, high)
  * - Official Jacq desktop client fingerprinting & headers (X-Jacq-Client-Version, etc.)
@@ -40,10 +41,11 @@ function loadStoredApiKey() {
 
 const DEFAULT_API_KEY = process.env.JACQ_API_KEY || loadStoredApiKey() || '';
 
-// --- Conversation Session Management (Prefix Matching) ---
+// --- Conversation Session Management (Prefix Matching & Preserved Reasoning) ---
 
 /**
- * Session storing active Jacq tasks, message histories, and persistent WebSocket connections.
+ * Session storing active Jacq tasks, message histories with preserved reasoning,
+ * and persistent WebSocket connections.
  */
 class ConversationSession {
   constructor({ id, taskId, apiKey, model, tools, reasoning }) {
@@ -53,11 +55,11 @@ class ConversationSession {
     this.model = model;
     this.tools = tools || [];
     this.reasoning = reasoning || null;
-    this.history = []; // Array of normalized message objects
+    this.history = []; // Array of normalized message objects (including reasoning blocks)
     this.ws = null;
     this.wsState = 'closed';
     this.pendingReqs = new Map();
-    this.pendingToolCall = null; // Stored if waiting for external caller tool result
+    this.pendingToolCall = null;
     this.activeStreamHandler = null;
     this.lastActiveAt = Date.now();
   }
@@ -83,10 +85,7 @@ class ConversationSession {
 
 class SessionStore {
   constructor(ttlMs = 60 * 60 * 1000) {
-    this.sessions = new Map(); // id -> ConversationSession
-    this.ttlMs = ttlMs;
-
-    // Periodic cleanup of idle sockets (keeps session metadata)
+    this.sessions = new Map();
     setInterval(() => this.cleanupIdle(), 60000).unref();
   }
 
@@ -108,7 +107,6 @@ class SessionStore {
 
   findMatchingSession(messages, apiKey) {
     if (!messages || messages.length === 0) return null;
-    // Look for longest matching prefix
     let bestMatch = null;
     let longestLen = -1;
 
@@ -166,7 +164,6 @@ function connectJacqSocket(session) {
 
     session.ws = ws;
     session.wsState = 'connecting';
-
     let settled = false;
 
     ws.on('open', () => {
@@ -177,7 +174,6 @@ function connectJacqSocket(session) {
       try {
         const msg = JSON.parse(raw.toString());
 
-        // Handle request-response pairing
         if (msg.id && session.pendingReqs.has(msg.id)) {
           const req = session.pendingReqs.get(msg.id);
           clearTimeout(req.timeout);
@@ -186,7 +182,6 @@ function connectJacqSocket(session) {
           return;
         }
 
-        // Pass to active turn event router
         if (session.activeStreamHandler) {
           session.activeStreamHandler(msg);
         }
@@ -213,7 +208,6 @@ function connectJacqSocket(session) {
       session.pendingReqs.clear();
     });
 
-    // Wait for first 'connected' frame
     const onFirstMessage = (raw) => {
       try {
         const msg = JSON.parse(raw.toString());
@@ -253,7 +247,7 @@ function sendJacqRequest(session, type, payload = {}, taskId = null) {
   });
 }
 
-// --- Request Execution Engine ---
+// --- Request Execution Engine with Preserved Reasoning Support ---
 
 async function executeJacqTurn({
   session,
@@ -271,7 +265,6 @@ async function executeJacqTurn({
   session.touch();
   const ws = await connectJacqSocket(session);
 
-  // 1. If new task or reconnect, ensure client registered with tool definitions
   const toolDefs = convertToolsToJacq(tools);
   await sendJacqRequest(session, 'client.register', {
     machineId: crypto.createHash('sha256').update(os.hostname() + os.userInfo().username).digest('hex').slice(0, 16),
@@ -283,13 +276,11 @@ async function executeJacqTurn({
     tools: toolDefs,
   });
 
-  // 2. Set Model & Reasoning if requested
   let targetModel = model && model !== 'auto' && model !== 'default' ? model : null;
   if (targetModel) {
     await sendJacqRequest(session, 'model.set', { modelId: targetModel }).catch(() => {});
   }
 
-  // 3. Create task or continue task
   let effectiveTaskId = session.taskId;
   if (!effectiveTaskId || !isContinuation) {
     const taskResp = await sendJacqRequest(session, 'task.create', {});
@@ -300,7 +291,6 @@ async function executeJacqTurn({
     session.taskId = effectiveTaskId;
   }
 
-  // 4. Format prompt or tool results
   let promptText = '';
   let pendingToolResolutions = [];
 
@@ -311,12 +301,18 @@ async function executeJacqTurn({
       pendingToolResolutions.push({ toolCallId, content });
     } else {
       const role = (msg.role || 'user').toUpperCase();
-      const content = typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content);
+      let content = typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content);
+      
+      // Preserve incoming reasoning/thinking content if present
+      if (msg.reasoning_content || msg.thinking) {
+        const reasoningText = msg.reasoning_content || msg.thinking;
+        content = `<thought>\n${reasoningText}\n</thought>\n\n${content}`;
+      }
+
       promptText += (promptText ? '\n\n' : '') + `${role}:\n${content}`;
     }
   }
 
-  // 5. If answering a pending tool execution on this session
   if (session.pendingToolCall && pendingToolResolutions.length > 0) {
     for (const tr of pendingToolResolutions) {
       const requestId = session.pendingToolCall.requestId;
@@ -333,7 +329,6 @@ async function executeJacqTurn({
     }
     session.pendingToolCall = null;
   } else {
-    // Send standard task message
     const messagePayload = {
       prompt: promptText || 'Continue',
     };
@@ -348,9 +343,9 @@ async function executeJacqTurn({
     await sendJacqRequest(session, 'task.message', messagePayload, effectiveTaskId);
   }
 
-  // 6. Hook stream handler for server events
   let completed = false;
   let accumulatedAssistantText = '';
+  let accumulatedReasoningText = '';
   let accumulatedToolCalls = [];
   let usageStats = { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 };
 
@@ -359,13 +354,15 @@ async function executeJacqTurn({
     completed = true;
     session.activeStreamHandler = null;
 
-    // Update history
     session.history.push(...newMessages);
-    if (accumulatedAssistantText || accumulatedToolCalls.length > 0) {
+    if (accumulatedAssistantText || accumulatedReasoningText || accumulatedToolCalls.length > 0) {
       const assistantMsg = {
         role: 'assistant',
         content: accumulatedAssistantText || null,
       };
+      if (accumulatedReasoningText) {
+        assistantMsg.reasoning_content = accumulatedReasoningText;
+      }
       if (accumulatedToolCalls.length > 0) {
         assistantMsg.tool_calls = accumulatedToolCalls;
       }
@@ -375,6 +372,7 @@ async function executeJacqTurn({
     onDone({
       finishReason,
       text: accumulatedAssistantText,
+      reasoningText: accumulatedReasoningText,
       toolCalls: accumulatedToolCalls,
       usage: usageStats,
     });
@@ -411,11 +409,7 @@ async function executeJacqTurn({
         accumulatedToolCalls.push(toolCallObj);
         session.pendingToolCall = { requestId, toolName, toolArgs };
 
-        if (onToolCall) {
-          onToolCall(toolCallObj);
-        }
-
-        // Finish current turn with 'tool_calls' so caller agent can execute tool
+        if (onToolCall) onToolCall(toolCallObj);
         finishTurn('completed', 'tool_calls');
         break;
       }
@@ -431,7 +425,6 @@ async function executeJacqTurn({
       }
 
       case 'prompt.pending': {
-        // Auto-respond to interactive ask_user requests
         const promptId = msg.payload?.promptId;
         if (promptId) {
           sendJacqRequest(
@@ -462,8 +455,6 @@ async function executeJacqTurn({
   };
 }
 
-// --- SSE Chunk Builders ---
-
 function openAIChatChunk(id, model, delta, finishReason = null) {
   return JSON.stringify({
     id,
@@ -484,10 +475,7 @@ function openAIResponseEvent(event, data) {
   return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
 }
 
-// --- HTTP Request Parsers & Handlers ---
-
 const server = http.createServer(async (req, res) => {
-  // CORS Headers
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Jacq-Client-Version');
@@ -500,21 +488,19 @@ const server = http.createServer(async (req, res) => {
 
   const urlPath = req.url.split('?')[0];
 
-  // Route: /v1/models
   if (req.method === 'GET' && (urlPath === '/v1/models' || urlPath === '/models')) {
     const authHeader = req.headers['authorization'] || '';
     const apiKey = authHeader.replace(/^Bearer\s+/i, '') || DEFAULT_API_KEY;
 
     try {
       let models = [
-        { id: 'auto', object: 'model', owned_by: 'relace', description: 'Jacq Auto model selection' },
+        { id: 'auto', object: 'model', owned_by: 'relace', description: 'Jacq Auto selection' },
         { id: 'claude-3-7-sonnet', object: 'model', owned_by: 'relace' },
         { id: 'claude-3-5-sonnet', object: 'model', owned_by: 'relace' },
         { id: 'glm-5.2', object: 'model', owned_by: 'relace' },
         { id: 'kimi-k2.7', object: 'model', owned_by: 'relace' },
       ];
 
-      // Try fetching live list from Jacq REST endpoint
       if (apiKey) {
         const liveRes = await fetch(`${JACQ_HTTP_URL}/api/models`, {
           headers: {
@@ -548,7 +534,6 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  // Route: /v1/usage (Relace Account Quota inspection)
   if (req.method === 'GET' && (urlPath === '/v1/usage' || urlPath === '/api/usage')) {
     const authHeader = req.headers['authorization'] || '';
     const apiKey = authHeader.replace(/^Bearer\s+/i, '') || DEFAULT_API_KEY;
@@ -570,7 +555,6 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  // Route: /v1/chat/completions and /v1/responses
   if (req.method === 'POST' && (urlPath === '/v1/chat/completions' || urlPath === '/v1/responses')) {
     let rawBody = '';
     req.on('data', (c) => (rawBody += c));
@@ -588,7 +572,6 @@ const server = http.createServer(async (req, res) => {
 
         const isResponsesApi = urlPath === '/v1/responses';
 
-        // Normalize messages across APIs
         let incomingMessages = [];
         if (Array.isArray(body.messages)) {
           incomingMessages = body.messages;
@@ -610,7 +593,6 @@ const server = http.createServer(async (req, res) => {
           (typeof body.reasoning === 'object' ? body.reasoning.effort : null) ||
           (body.thinking ? 'high' : null);
 
-        // Find or create matching conversation session (prefix matching)
         let matchingSession = sessionStore.findMatchingSession(incomingMessages, apiKey);
         let isContinuation = false;
         let newMessages = [];
@@ -632,7 +614,6 @@ const server = http.createServer(async (req, res) => {
 
         const responseId = isResponsesApi ? `resp_${crypto.randomUUID()}` : `chatcmpl-${crypto.randomUUID()}`;
 
-        // 1. Streaming Mode
         if (stream) {
           res.writeHead(200, {
             'Content-Type': 'text/event-stream',
@@ -688,8 +669,18 @@ const server = http.createServer(async (req, res) => {
                 res.write(`data: ${openAIChatChunk(responseId, model, { tool_calls: [toolCall] }, 'tool_calls')}\n\n`);
               }
             },
-            onDone: ({ finishReason, text, toolCalls, usage }) => {
+            onDone: ({ finishReason, text, reasoningText, toolCalls, usage }) => {
               if (isResponsesApi) {
+                if (reasoningText) {
+                  res.write(openAIResponseEvent('response.output_item.added', {
+                    output_index: 2,
+                    item: {
+                      id: `item_reasoning_${crypto.randomUUID()}`,
+                      type: 'reasoning',
+                      content: [{ type: 'text', text: reasoningText }],
+                    }
+                  }));
+                }
                 res.write(openAIResponseEvent('response.text.done', {
                   output_index: 0,
                   content_index: 0,
@@ -715,7 +706,6 @@ const server = http.createServer(async (req, res) => {
             },
           });
         } else {
-          // 2. Non-Streaming Mode
           await executeJacqTurn({
             session: matchingSession,
             isContinuation,
@@ -723,11 +713,18 @@ const server = http.createServer(async (req, res) => {
             tools,
             model,
             reasoningEffort,
-            onDone: ({ finishReason, text, toolCalls, usage }) => {
+            onDone: ({ finishReason, text, reasoningText, toolCalls, usage }) => {
               res.writeHead(200, { 'Content-Type': 'application/json' });
 
               if (isResponsesApi) {
                 const outputItems = [];
+                if (reasoningText) {
+                  outputItems.push({
+                    id: `item_reasoning_${crypto.randomUUID()}`,
+                    type: 'reasoning',
+                    content: [{ type: 'text', text: reasoningText }],
+                  });
+                }
                 if (text) {
                   outputItems.push({
                     id: `item_${crypto.randomUUID()}`,
@@ -757,6 +754,9 @@ const server = http.createServer(async (req, res) => {
                 );
               } else {
                 const messageObj = { role: 'assistant', content: text || null };
+                if (reasoningText) {
+                  messageObj.reasoning_content = reasoningText;
+                }
                 if (toolCalls && toolCalls.length > 0) {
                   messageObj.tool_calls = toolCalls;
                 }
@@ -798,15 +798,5 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, () => {
-  console.log(`=======================================================`);
-  console.log(` Jacq OpenAI Responses & Chat Proxy Online`);
-  console.log(` Port:             ${PORT}`);
-  console.log(` Base URL:         http://localhost:${PORT}/v1`);
-  console.log(` Client Version:   ${CLIENT_VERSION}`);
-  console.log(` Default API Key:  ${DEFAULT_API_KEY ? 'Loaded from ~/.jacq/config.json' : 'None (provide via Bearer header)'}`);
-  console.log(` Supported Routes: /v1/responses`);
-  console.log(`                   /v1/chat/completions`);
-  console.log(`                   /v1/models`);
-  console.log(`                   /v1/usage`);
-  console.log(`=======================================================`);
+  console.log(`Jacq OpenAI Proxy running on port ${PORT}`);
 });
