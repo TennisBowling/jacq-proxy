@@ -5,7 +5,9 @@
   "main": "index.mjs",
   "type": "module",
   "scripts": {
-    "start": "node index.mjs"
+    "start": "node index.mjs",
+    "login": "node auth.mjs login",
+    "auth-status": "node auth.mjs status"
   },
   "dependencies": {
     "ws": "^8.18.0"

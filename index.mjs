@@ -19,25 +19,14 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
+import { loadStoredApiKey, CLIENT_VERSION as AUTH_CLIENT_VERSION } from './auth.mjs';
 
 const PORT = parseInt(process.env.PORT || '8000', 10);
 const JACQ_HTTP_URL = (process.env.JACQ_HTTP_URL || 'https://jacq.relace.run').replace(/\/+$/, '');
 const JACQ_WS_URL = (process.env.JACQ_WS_URL || 'wss://jacq.relace.run/ws').replace(/\/+$/, '');
-const CLIENT_VERSION = process.env.JACQ_CLIENT_VERSION || '0.3.2991+6da2a0f';
+const CLIENT_VERSION = AUTH_CLIENT_VERSION;
 const DESKTOP_SCHEME = 'jacq';
-const USER_AGENT = 'Jacq/0.3.2991';
-
-// Load stored API key from ~/.jacq/config.json if present
-function loadStoredApiKey() {
-  try {
-    const configPath = process.env.JACQ_CONFIG_FILE || path.join(os.homedir(), '.jacq', 'config.json');
-    if (fs.existsSync(configPath)) {
-      const data = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-      return data.api_key || data.apiKey || null;
-    }
-  } catch {}
-  return null;
-}
+const USER_AGENT = `Jacq/${CLIENT_VERSION.split('+')[0]}`;
 
 const DEFAULT_API_KEY = process.env.JACQ_API_KEY || loadStoredApiKey() || '';
 
