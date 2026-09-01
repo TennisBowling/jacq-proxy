@@ -254,15 +254,17 @@ function installTemporaryMacProtocol(flowId) {
     `  set scriptPath to ${appleScriptString(script)}`,
     `  set flowId to ${appleScriptString(flowId)}`,
     '  do shell script quoted form of nodePath & " " & quoted form of scriptPath & " callback " & quoted form of flowId & " " & quoted form of theURL',
+    '  quit',
     'end open location',
     '',
-    'on run',
-    'end run',
+    'on idle',
+    '  return 60',
+    'end idle',
     '',
   ].join('\n');
   fs.writeFileSync(sourcePath, source, { mode: 0o600 });
 
-  const compiled = spawnSync('osacompile', ['-o', appPath, sourcePath], {
+  const compiled = spawnSync('osacompile', ['-s', '-o', appPath, sourcePath], {
     encoding: 'utf8',
     windowsHide: true,
   });
