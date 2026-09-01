@@ -275,19 +275,20 @@ function installTemporaryMacProtocol(flowId) {
   const plistBuddy = '/usr/libexec/PlistBuddy';
   const plistCommands = [
     'Delete :CFBundleURLTypes',
+    'Delete :CFBundleIdentifier',
     'Add :CFBundleURLTypes array',
     'Add :CFBundleURLTypes:0 dict',
     'Add :CFBundleURLTypes:0:CFBundleURLName string Jacq Proxy Login',
     'Add :CFBundleURLTypes:0:CFBundleURLSchemes array',
     'Add :CFBundleURLTypes:0:CFBundleURLSchemes:0 string jacq',
-    'Set :CFBundleIdentifier ai.relace.jacq-proxy-auth',
+    'Add :CFBundleIdentifier string ai.relace.jacq-proxy-auth',
   ];
   for (const command of plistCommands) {
     const result = spawnSync(plistBuddy, ['-c', command, plist], {
       encoding: 'utf8',
       windowsHide: true,
     });
-    // The first delete normally fails because the key does not exist.
+    // Deletes are upsert preparation and may fail when the key is absent.
     if (result.status !== 0 && !command.startsWith('Delete ')) {
       fs.rmSync(appPath, { recursive: true, force: true });
       throw new Error(`Could not configure the temporary Jacq callback app: ${result.stderr || result.stdout}`);
