@@ -244,16 +244,16 @@ function appleScriptString(value) {
 function installTemporaryMacProtocol(flowId) {
   if (process.platform !== 'darwin') throw new Error('macOS callback registration is unavailable');
   ensurePrivateDir();
+  // Remove any orphaned helper from an earlier timed-out attempt.
+  spawnSync('pkill', ['-f', '/Jacq Proxy Login-.*\\.app/Contents/MacOS/applet'], { stdio: 'ignore' });
   const appPath = path.join(APP_DIR, `Jacq Proxy Login-${flowId}.app`);
   const sourcePath = path.join(APP_DIR, `jacq-login-${flowId}.applescript`);
-  const node = process.execPath;
-  const script = fileURLToPath(import.meta.url);
+  const target = callbackFile(flowId);
   const source = [
+    `property callbackPath : ${appleScriptString(target)}`,
+    '',
     'on open location theURL',
-    `  set nodePath to ${appleScriptString(node)}`,
-    `  set scriptPath to ${appleScriptString(script)}`,
-    `  set flowId to ${appleScriptString(flowId)}`,
-    '  do shell script quoted form of nodePath & " " & quoted form of scriptPath & " callback " & quoted form of flowId & " " & quoted form of theURL',
+    '  do shell script "/usr/bin/printf %s " & quoted form of theURL & " > " & quoted form of callbackPath',
     '  quit',
     'end open location',
     '',
@@ -281,9 +281,10 @@ function installTemporaryMacProtocol(flowId) {
     'Add :CFBundleURLTypes array',
     'Add :CFBundleURLTypes:0 dict',
     'Add :CFBundleURLTypes:0:CFBundleURLName string Jacq Proxy Login',
+    'Add :CFBundleURLTypes:0:CFBundleTypeRole string Viewer',
     'Add :CFBundleURLTypes:0:CFBundleURLSchemes array',
     'Add :CFBundleURLTypes:0:CFBundleURLSchemes:0 string jacq',
-    'Add :CFBundleIdentifier string ai.relace.jacq-proxy-auth',
+    `Add :CFBundleIdentifier string ai.relace.jacq-proxy-auth.${flowId.replace(/-/g, '')}`,
   ];
   for (const command of plistCommands) {
     const result = spawnSync(plistBuddy, ['-c', command, plist], {
@@ -304,7 +305,45 @@ function installTemporaryMacProtocol(flowId) {
     throw new Error(`Could not register the jacq:// callback app: ${registered.stderr || registered.stdout}`);
   }
 
+  // Verify the applet can actually receive an open-location event before
+  // involving the browser. This prevents a silent two-minute wait when macOS
+  // accepts the scheme registration but the helper itself is broken.
+  const probeUrl = `jacq://callback?probe=${flowId}`;
+  try { fs.unlinkSync(target); } catch {}
+  const probed = spawnSync('open', ['-g', '-a', appPath, probeUrl], { encoding: 'utf8', windowsHide: true });
+  if (probed.status !== 0) {
+    spawnSync(lsregister, ['-u', appPath], { windowsHide: true, stdio: 'ignore' });
+    fs.rmSync(appPath, { recursive: true, force: true });
+    throw new Error(`Could not launch the temporary Jacq callback app: ${probed.stderr || probed.stdout}`);
+  }
+  const probeDeadline = Date.now() + 5_000;
+  let probeReceived = false;
+  while (Date.now() < probeDeadline) {
+    try {
+      probeReceived = fs.readFileSync(target, 'utf8').trim() === probeUrl;
+      if (probeReceived) break;
+    } catch {}
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+  }
+  try { fs.unlinkSync(target); } catch {}
+  if (!probeReceived) {
+    spawnSync('pkill', ['-f', appPath], { stdio: 'ignore' });
+    spawnSync(lsregister, ['-u', appPath], { windowsHide: true, stdio: 'ignore' });
+    fs.rmSync(appPath, { recursive: true, force: true });
+    throw new Error('The temporary macOS callback app launched but did not receive its self-test URL');
+  }
+
+  // The probe handler quits. Relaunch it idle so the browser callback cannot
+  // beat applet startup.
+  const launched = spawnSync('open', ['-g', '-a', appPath], { encoding: 'utf8', windowsHide: true });
+  if (launched.status !== 0) {
+    spawnSync(lsregister, ['-u', appPath], { windowsHide: true, stdio: 'ignore' });
+    fs.rmSync(appPath, { recursive: true, force: true });
+    throw new Error(`Could not relaunch the temporary Jacq callback app: ${launched.stderr || launched.stdout}`);
+  }
+
   return () => {
+    spawnSync('pkill', ['-f', appPath], { stdio: 'ignore' });
     spawnSync(lsregister, ['-u', appPath], { windowsHide: true, stdio: 'ignore' });
     fs.rmSync(appPath, { recursive: true, force: true });
   };
@@ -321,9 +360,11 @@ async function waitForCallback(flowId, timeoutMs) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try {
-      const record = JSON.parse(fs.readFileSync(file, 'utf8'));
+      const raw = fs.readFileSync(file, 'utf8').trim();
+      const url = raw.startsWith('{') ? JSON.parse(raw).url : raw;
+      if (!url) throw new Error('empty callback');
       fs.unlinkSync(file);
-      return record.url;
+      return url;
     } catch {}
     await new Promise((resolve) => setTimeout(resolve, 200));
   }
