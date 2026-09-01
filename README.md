@@ -20,7 +20,7 @@ npm install
 
 ## Windows login (no Jacq app needed)
 
-The proxy implements Jacq’s browser PKCE flow itself. No macOS/Linux Jacq install and no administrator access are required.
+The proxy implements Jacq’s browser PKCE flow itself. It supports native Windows, PowerShell, and WSL; no macOS/Linux Jacq install and no administrator access are required.
 
 ```powershell
 npm install
@@ -28,7 +28,7 @@ npm run login
 npm start
 ```
 
-`npm run login` temporarily registers a per-user `jacq://` callback handler under `HKCU`, opens the Relace sign-in page, exchanges the authorization code using the current official Jacq client version, validates the session, then restores the previous protocol handler. The token is encrypted with Windows DPAPI for the current user.
+`npm run login` temporarily registers a per-user `jacq://` callback handler under `HKCU` (including when launched from WSL), opens the Relace sign-in page, exchanges the authorization code using the current official Jacq client version, validates the session, then restores the previous protocol handler. The token is encrypted with Windows DPAPI for the current user.
 
 If protocol registration is blocked by policy, use `npm run login -- --manual` and paste the final `jacq://callback?...` URL back into the terminal.
 

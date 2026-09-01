@@ -10,10 +10,22 @@ const HTTP_URL = (process.env.JACQ_HTTP_URL || 'https://jacq.relace.run').replac
 export const CLIENT_VERSION = process.env.JACQ_CLIENT_VERSION || '0.3.3020+e7da41d';
 const CALLBACK_URL = 'jacq://callback';
 const LOGIN_TIMEOUT_MS = Number(process.env.JACQ_LOGIN_TIMEOUT_MS || 120_000);
+function detectWsl() {
+  if (process.platform !== 'linux') return false;
+  if (process.env.WSL_DISTRO_NAME || process.env.WSL_INTEROP) return true;
+  try {
+    return /microsoft|wsl/i.test(fs.readFileSync('/proc/sys/kernel/osrelease', 'utf8'));
+  } catch {
+    return false;
+  }
+}
+
+const IS_WSL = detectWsl();
+const HAS_WINDOWS_HOST = process.platform === 'win32' || IS_WSL;
 const APP_DIR = process.platform === 'win32'
   ? path.join(process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'), 'jacq-proxy')
   : path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'jacq-proxy');
-const TOKEN_FILE = path.join(APP_DIR, process.platform === 'win32' ? 'auth_token.dpapi' : 'auth_token');
+const TOKEN_FILE = path.join(APP_DIR, HAS_WINDOWS_HOST ? 'auth_token.dpapi' : 'auth_token');
 const DEVICE_FILE = path.join(APP_DIR, 'device_id');
 const CALLBACK_DIR = path.join(APP_DIR, 'callbacks');
 const REG_KEY = 'HKCU\\Software\\Classes\\jacq';
@@ -92,7 +104,7 @@ function restrictFileToCurrentWindowsUser(file) {
 
 export function saveStoredApiKey(token) {
   ensurePrivateDir();
-  if (process.platform === 'win32') {
+  if (HAS_WINDOWS_HOST) {
     fs.writeFileSync(TOKEN_FILE, dpapiProtect(token), { mode: 0o600 });
     restrictFileToCurrentWindowsUser(TOKEN_FILE);
   } else {
@@ -104,7 +116,7 @@ export function loadStoredApiKey() {
   if (process.env.JACQ_API_KEY) return process.env.JACQ_API_KEY;
   try {
     const stored = fs.readFileSync(TOKEN_FILE, 'utf8').trim();
-    if (stored) return process.platform === 'win32' ? dpapiUnprotect(stored) : stored;
+    if (stored) return HAS_WINDOWS_HOST ? dpapiUnprotect(stored) : stored;
   } catch {}
 
   // Compatibility with the old Jacq TUI and early versions of this proxy.
@@ -124,7 +136,7 @@ function authStartUrl(deviceId, challenge) {
 }
 
 function openBrowser(url) {
-  if (process.platform === 'win32') {
+  if (HAS_WINDOWS_HOST) {
     const p = spawn('rundll32.exe', ['url.dll,FileProtocolHandler', url], {
       detached: true,
       stdio: 'ignore',
@@ -162,15 +174,24 @@ function reg(...args) {
 }
 
 function installTemporaryWindowsProtocol(flowId) {
-  if (process.platform !== 'win32') throw new Error('Automatic protocol registration is Windows-only');
+  if (!HAS_WINDOWS_HOST) throw new Error('Automatic protocol registration is Windows-only');
   ensurePrivateDir();
-  const backup = path.join(APP_DIR, `jacq-protocol-${flowId}.reg`);
+  const tempResult = spawnSync('cmd.exe', ['/d', '/s', '/c', 'echo', '%TEMP%'], {
+    encoding: 'utf8',
+    windowsHide: true,
+  });
+  const windowsTemp = tempResult.status === 0 && tempResult.stdout.trim()
+    ? tempResult.stdout.trim()
+    : 'C:\\Windows\\Temp';
+  const backup = path.win32.join(windowsTemp, `jacq-protocol-${flowId}.reg`);
   const exported = reg('export', REG_KEY, backup, '/y');
   const hadExisting = exported.status === 0;
 
-  const node = process.execPath;
   const script = fileURLToPath(import.meta.url);
-  const command = `"${node}" "${script}" callback "${flowId}" "%1"`;
+  const distroArg = process.env.WSL_DISTRO_NAME ? `-d "${process.env.WSL_DISTRO_NAME}" ` : '';
+  const command = IS_WSL
+    ? `"C:\\Windows\\System32\\wsl.exe" ${distroArg}-- "${process.execPath}" "${script}" callback "${flowId}" "%1"`
+    : `"${process.execPath}" "${script}" callback "${flowId}" "%1"`;
 
   for (const args of [
     ['add', REG_KEY, '/ve', '/d', 'URL:Jacq Protocol', '/f'],
@@ -179,6 +200,7 @@ function installTemporaryWindowsProtocol(flowId) {
   ]) {
     const r = reg(...args);
     if (r.status !== 0) {
+      reg('delete', REG_KEY, '/f');
       if (hadExisting) reg('import', backup);
       throw new Error(`Could not register jacq:// callback handler: ${r.stderr || r.stdout}`);
     }
@@ -186,8 +208,11 @@ function installTemporaryWindowsProtocol(flowId) {
 
   return () => {
     reg('delete', REG_KEY, '/f');
-    if (hadExisting && fs.existsSync(backup)) reg('import', backup);
-    try { fs.unlinkSync(backup); } catch {}
+    if (hadExisting) reg('import', backup);
+    spawnSync('cmd.exe', ['/d', '/s', '/c', 'del', '/q', backup], {
+      windowsHide: true,
+      stdio: 'ignore',
+    });
   };
 }
 
@@ -224,7 +249,7 @@ async function exchangeCode({ code, verifier, deviceId }) {
       verifier,
       device_id: deviceId,
       hostname: os.hostname(),
-      os: process.platform,
+      os: HAS_WINDOWS_HOST ? 'win32' : process.platform,
     }),
   });
   const text = await response.text();
@@ -259,7 +284,7 @@ export async function login({ manual = false } = {}) {
   let callbackUrl;
 
   try {
-    if (process.platform === 'win32' && !manual) {
+    if (HAS_WINDOWS_HOST && !manual) {
       restoreProtocol = installTemporaryWindowsProtocol(flowId);
       try { fs.unlinkSync(callbackFile(flowId)); } catch {}
       console.log('Opening your browser for Jacq sign-in…');
