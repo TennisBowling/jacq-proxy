@@ -22,6 +22,7 @@ function detectWsl() {
 
 const IS_WSL = detectWsl();
 const HAS_WINDOWS_HOST = process.platform === 'win32' || IS_WSL;
+const HAS_AUTOMATIC_PROTOCOL = HAS_WINDOWS_HOST || process.platform === 'darwin';
 const APP_DIR = process.platform === 'win32'
   ? path.join(process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'), 'jacq-proxy')
   : path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'jacq-proxy');
@@ -102,11 +103,26 @@ function restrictFileToCurrentWindowsUser(file) {
   });
 }
 
+function macKeychain(action, token = null) {
+  const account = os.userInfo().username;
+  const args = action === 'write'
+    ? ['add-generic-password', '-a', account, '-s', 'jacq-proxy', '-w', token, '-U']
+    : ['find-generic-password', '-a', account, '-s', 'jacq-proxy', '-w'];
+  return spawnSync('security', args, {
+    encoding: 'utf8',
+    windowsHide: true,
+    stdio: action === 'write' ? 'ignore' : ['ignore', 'pipe', 'ignore'],
+  });
+}
+
 export function saveStoredApiKey(token) {
   ensurePrivateDir();
   if (HAS_WINDOWS_HOST) {
     fs.writeFileSync(TOKEN_FILE, dpapiProtect(token), { mode: 0o600 });
     restrictFileToCurrentWindowsUser(TOKEN_FILE);
+  } else if (process.platform === 'darwin') {
+    const result = macKeychain('write', token);
+    if (result.status !== 0) throw new Error('Could not save the Jacq token in macOS Keychain');
   } else {
     fs.writeFileSync(TOKEN_FILE, token, { mode: 0o600 });
   }
@@ -114,6 +130,11 @@ export function saveStoredApiKey(token) {
 
 export function loadStoredApiKey() {
   if (process.env.JACQ_API_KEY) return process.env.JACQ_API_KEY;
+  if (process.platform === 'darwin') {
+    const keychain = macKeychain('read');
+    const token = keychain.status === 0 ? keychain.stdout.trim() : '';
+    if (token) return token;
+  }
   try {
     const stored = fs.readFileSync(TOKEN_FILE, 'utf8').trim();
     if (stored) return HAS_WINDOWS_HOST ? dpapiUnprotect(stored) : stored;
@@ -216,6 +237,82 @@ function installTemporaryWindowsProtocol(flowId) {
   };
 }
 
+function appleScriptString(value) {
+  return `"${String(value).replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+}
+
+function installTemporaryMacProtocol(flowId) {
+  if (process.platform !== 'darwin') throw new Error('macOS callback registration is unavailable');
+  ensurePrivateDir();
+  const appPath = path.join(APP_DIR, `Jacq Proxy Login-${flowId}.app`);
+  const sourcePath = path.join(APP_DIR, `jacq-login-${flowId}.applescript`);
+  const node = process.execPath;
+  const script = fileURLToPath(import.meta.url);
+  const source = [
+    'on open location theURL',
+    `  set nodePath to ${appleScriptString(node)}`,
+    `  set scriptPath to ${appleScriptString(script)}`,
+    `  set flowId to ${appleScriptString(flowId)}`,
+    '  do shell script quoted form of nodePath & " " & quoted form of scriptPath & " callback " & quoted form of flowId & " " & quoted form of theURL',
+    'end open location',
+    '',
+    'on run',
+    'end run',
+    '',
+  ].join('\n');
+  fs.writeFileSync(sourcePath, source, { mode: 0o600 });
+
+  const compiled = spawnSync('osacompile', ['-o', appPath, sourcePath], {
+    encoding: 'utf8',
+    windowsHide: true,
+  });
+  try { fs.unlinkSync(sourcePath); } catch {}
+  if (compiled.status !== 0) {
+    throw new Error(`Could not create the temporary Jacq callback app: ${compiled.stderr || compiled.stdout}`);
+  }
+
+  const plist = path.join(appPath, 'Contents', 'Info.plist');
+  const plistBuddy = '/usr/libexec/PlistBuddy';
+  const plistCommands = [
+    'Delete :CFBundleURLTypes',
+    'Add :CFBundleURLTypes array',
+    'Add :CFBundleURLTypes:0 dict',
+    'Add :CFBundleURLTypes:0:CFBundleURLName string Jacq Proxy Login',
+    'Add :CFBundleURLTypes:0:CFBundleURLSchemes array',
+    'Add :CFBundleURLTypes:0:CFBundleURLSchemes:0 string jacq',
+    'Set :CFBundleIdentifier ai.relace.jacq-proxy-auth',
+  ];
+  for (const command of plistCommands) {
+    const result = spawnSync(plistBuddy, ['-c', command, plist], {
+      encoding: 'utf8',
+      windowsHide: true,
+    });
+    // The first delete normally fails because the key does not exist.
+    if (result.status !== 0 && !command.startsWith('Delete ')) {
+      fs.rmSync(appPath, { recursive: true, force: true });
+      throw new Error(`Could not configure the temporary Jacq callback app: ${result.stderr || result.stdout}`);
+    }
+  }
+
+  const lsregister = '/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister';
+  const registered = spawnSync(lsregister, ['-f', appPath], { encoding: 'utf8', windowsHide: true });
+  if (registered.status !== 0) {
+    fs.rmSync(appPath, { recursive: true, force: true });
+    throw new Error(`Could not register the jacq:// callback app: ${registered.stderr || registered.stdout}`);
+  }
+
+  return () => {
+    spawnSync(lsregister, ['-u', appPath], { windowsHide: true, stdio: 'ignore' });
+    fs.rmSync(appPath, { recursive: true, force: true });
+  };
+}
+
+function installTemporaryProtocol(flowId) {
+  if (HAS_WINDOWS_HOST) return installTemporaryWindowsProtocol(flowId);
+  if (process.platform === 'darwin') return installTemporaryMacProtocol(flowId);
+  throw new Error('Automatic jacq:// callback registration is unsupported on this OS');
+}
+
 async function waitForCallback(flowId, timeoutMs) {
   const file = callbackFile(flowId);
   const deadline = Date.now() + timeoutMs;
@@ -284,8 +381,8 @@ export async function login({ manual = false } = {}) {
   let callbackUrl;
 
   try {
-    if (HAS_WINDOWS_HOST && !manual) {
-      restoreProtocol = installTemporaryWindowsProtocol(flowId);
+    if (HAS_AUTOMATIC_PROTOCOL && !manual) {
+      restoreProtocol = installTemporaryProtocol(flowId);
       try { fs.unlinkSync(callbackFile(flowId)); } catch {}
       console.log('Opening your browser for Jacq sign-in…');
       openBrowser(startUrl);
@@ -302,7 +399,12 @@ export async function login({ manual = false } = {}) {
   }
 
   const callback = new URL(callbackUrl);
-  if (callback.protocol !== 'jacq:' || callback.hostname !== 'callback') throw new Error('Invalid callback URL');
+  if (callback.protocol === 'https:' && callback.hostname === 'app.relace.ai') {
+    throw new Error('That is the browser authorization page, not the final jacq://callback?code=... URL');
+  }
+  if (callback.protocol !== 'jacq:' || callback.hostname !== 'callback') {
+    throw new Error('Invalid callback URL; it must begin with jacq://callback?code=');
+  }
   const authError = callback.searchParams.get('error');
   if (authError) throw new Error(authError === 'access_denied' ? 'Login was denied' : `Login failed: ${authError}`);
   const code = callback.searchParams.get('code');
