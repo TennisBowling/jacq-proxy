@@ -1,14 +1,19 @@
 # jacq-proxy
 
-An OpenAI-compatible proxy server for the Relace Jacq agent gateway. It exposes both `/v1/responses` (OpenAI Responses API) and `/v1/chat/completions` (Chat Completions API) backed by `wss://jacq.relace.run/ws` and `https://jacq.relace.run`.
+An OpenAI- and OpenRouter-compatible HTTP proxy for the Relace Jacq agent gateway.
+
+It supports the OpenAI Responses and Chat Completions APIs in its default mode. Start it with `--openrouter` when a client expects OpenRouter's Chat Completions request, response, streaming, error, reasoning, and usage shapes.
 
 ## Features
 
-- **OpenAI `/v1/responses` and `/v1/chat/completions`**: Works as a drop-in backend for Cursor, Cline, Open WebUI, LiteLLM, or the standard OpenAI SDKs.
-- **Stateful Conversation Continuation**: Uses message prefix matching to continue existing Jacq tasks instead of creating redundant threads on every turn.
-- **Custom Tool Pass-Through**: Translates OpenAI function definitions to Jacq tools (`client.register`), catches remote tool calls from the agent, and routes results back into the agent loop.
-- **Reasoning Controls**: Translates `reasoning_effort` (`low`, `medium`, `high`) to Jacq's backend thinking configuration.
-- **Official Client Fingerprinting**: Sends official client headers (`X-Jacq-Client-Version`, `X-Jacq-Desktop-Scheme`, etc.).
+- **Two compatibility modes**: the existing OpenAI-compatible behavior remains the default, while `--openrouter` switches `/v1/chat/completions` to OpenRouter semantics.
+- **OpenRouter model discovery in every mode**: `/v1/models` and `/models` always return the current `data`, `total_count`, and `links` envelope with OpenRouter-style model records.
+- **Stateful continuation**: exact message-prefix matching reuses the same Jacq task instead of rebuilding a conversation for every turn.
+- **Reasoning controls**: accepts `reasoning_effort`, `reasoning.effort`, token budgets, `enabled`, `exclude`, `include_reasoning`, and supported pro-thinking controls.
+- **Reasoning round trips**: preserves `reasoning`, `reasoning_content`, and ordered `reasoning_details` when assistant messages are sent back on later turns.
+- **Detailed usage**: returns OpenRouter-style cache, reasoning-token, BYOK, and upstream-cost accounting.
+- **Function tools**: converts requested external functions to OpenRouter `tool_calls` and accepts matching tool-result messages on the next turn.
+- **Current Jacq transport**: creates tasks over HTTP and streams their per-task WebSocket feeds using the current desktop client fingerprint.
 
 ## Setup
 
@@ -18,58 +23,91 @@ cd jacq-proxy
 npm install
 ```
 
-## Browser login without the Jacq app
+## Authentication
 
-The proxy implements Jacq’s browser PKCE flow itself. It supports native macOS, native Windows, PowerShell, and WSL; no Jacq desktop install or administrator access is required.
+The proxy forwards the request's bearer token to Jacq. You can instead set `JACQ_API_KEY`, or log in once and let the proxy read the stored credential:
 
-```powershell
-npm install
+```bash
 npm run login
-npm start
 ```
 
-`npm run login` temporarily registers a `jacq://` callback helper, opens the Relace sign-in page, exchanges the authorization code using the current official Jacq client version, validates the session, then removes the helper. Tokens are stored in macOS Keychain or encrypted with Windows DPAPI for the current user.
+The login command implements Jacq's browser PKCE flow on macOS, native Windows, PowerShell, and WSL. It temporarily registers a `jacq://` callback helper, exchanges and validates the authorization code, and then removes the helper. Credentials are stored in macOS Keychain or encrypted with Windows DPAPI for the current user.
 
-If protocol registration is blocked by policy, use `npm run login -- --manual` and paste the final `jacq://callback?...` URL back into the terminal.
+If protocol registration is blocked, use `npm run login -- --manual` and paste the final `jacq://callback?...` URL into the terminal.
 
 ## Running
 
-```bash
-# Option 1: Using environment variables
-export JACQ_API_KEY="rlc-YOUR_KEY" # Optional if already logged into ~/.jacq/config.json
-node index.mjs
+Default OpenAI-compatible mode:
 
-# Option 2: Custom port
-PORT=8000 node index.mjs
+```bash
+npm start
+```
+
+OpenRouter Chat Completions mode:
+
+```bash
+npm run start:openrouter
+# equivalent: node index.mjs --openrouter
+```
+
+The default port is `8000`. Override it with `PORT`, for example:
+
+```bash
+PORT=9000 npm run start:openrouter
 ```
 
 ## Endpoints
 
-- `POST /v1/responses` - OpenAI Responses API (streaming & non-streaming)
-- `POST /v1/chat/completions` - OpenAI Chat Completions API (streaming & non-streaming)
-- `GET /v1/models` - Lists available models from Jacq
-- `GET /v1/usage` - Inspects account usage and remaining quota
+- `POST /v1/chat/completions` — OpenAI style by default; OpenRouter style with `--openrouter`
+- `POST /v1/responses` — OpenAI Responses API in both modes
+- `GET /v1/models` and `GET /models` — OpenRouter model-list format in both modes
+- `GET /v1/usage` — Jacq account usage and remaining quota
 
-## Quick Example (Python)
+## OpenRouter example
 
-```python
-from openai import OpenAI
+Both reasoning spellings are accepted. The nested form is shown here:
 
-client = OpenAI(
-    base_url="http://localhost:8000/v1",
-    api_key="rlc-YOUR_KEY",
-)
+```bash
+curl http://localhost:8000/v1/chat/completions \
+  -H "Authorization: Bearer $JACQ_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "auto",
+    "messages": [{"role": "user", "content": "Explain Raft in two sentences."}],
+    "reasoning": {"effort": "high"},
+    "stream": false
+  }'
+```
 
-response = client.chat.completions.create(
-    model="claude-3-7-sonnet",
-    messages=[
-        {"role": "user", "content": "Explain raft consensus in two sentences."}
-    ],
-    extra_body={"reasoning_effort": "high"},
-    stream=True,
-)
+The shorthand is equivalent:
 
-for chunk in response:
-    if chunk.choices and chunk.choices[0].delta.content:
-        print(chunk.choices[0].delta.content, end="")
+```json
+{"reasoning_effort":"high"}
+```
+
+When continuing a reasoning response, send the assistant message back unchanged—including `reasoning_details`—before the next user or tool message. The proxy uses it for exact history matching and preserves the ordered details during replay:
+
+```json
+{
+  "messages": [
+    {"role": "user", "content": "What is 19 + 23?"},
+    {
+      "role": "assistant",
+      "content": "42",
+      "reasoning": "...",
+      "reasoning_details": [{"type": "reasoning.text", "text": "...", "index": 0}]
+    },
+    {"role": "user", "content": "Check that result."}
+  ]
+}
+```
+
+Jacq retains hidden reasoning inside a reused task. Its current task feed does not always expose the plaintext reasoning itself; in that case the response contains `reasoning: null`, while `usage.completion_tokens_details.reasoning_tokens` still reports the hidden-token count. Use `reasoning.exclude: true` to omit reasoning fields explicitly.
+
+Reasoning effort is translated to Jacq's `model_selection.thinking` settings for concrete models. Jacq's literal `auto` selection does not accept a thinking override, so auto-selected requests use the chosen model's server-side reasoning default.
+
+## Tests
+
+```bash
+npm test
 ```

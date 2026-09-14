@@ -7,7 +7,7 @@ import readline from 'readline';
 import { fileURLToPath, pathToFileURL } from 'url';
 
 const HTTP_URL = (process.env.JACQ_HTTP_URL || 'https://jacq.relace.run').replace(/\/+$/, '');
-export const CLIENT_VERSION = process.env.JACQ_CLIENT_VERSION || '0.3.3020+e7da41d';
+export const CLIENT_VERSION = process.env.JACQ_CLIENT_VERSION || '0.3.3074+75b5948';
 const CALLBACK_URL = 'jacq://callback';
 const LOGIN_TIMEOUT_MS = Number(process.env.JACQ_LOGIN_TIMEOUT_MS || 120_000);
 function detectWsl() {
