@@ -31,9 +31,13 @@ The proxy forwards the request's bearer token to Jacq. You can instead set `JACQ
 npm run login
 ```
 
-The login command implements Jacq's browser PKCE flow on macOS, native Windows, PowerShell, and WSL. It temporarily registers a `jacq://` callback helper, exchanges and validates the authorization code, and then removes the helper. Credentials are stored in macOS Keychain or encrypted with Windows DPAPI for the current user.
+The command prints an approval URL that you can open in any browser, including when the proxy is running on a remote server. After approving, paste the final `jacq://callback?code=...` target—or just its authorization code—back into the terminal. It also accepts a URL-encoded callback, copied JSON containing `code`, or text containing the callback.
 
-If protocol registration is blocked, use `npm run login -- --manual` and paste the final `jacq://callback?...` URL into the terminal.
+Relace currently requires the `jacq://` callback and does not expose a polling or localhost device-login flow. The original `https://app.relace.ai/auth/device?...` approval-page URL is therefore not the result to paste. If the browser offers to open Jacq, copy that link/target instead; it contains the one-time code.
+
+To open the printed URL automatically while keeping the copy/paste flow, run `npm run login -- --browser`. For local debugging only, `npm run login -- --native` temporarily registers a native callback helper and captures the redirect automatically on macOS, native Windows, PowerShell, and WSL.
+
+The command exchanges and validates the one-time code. Credentials are stored in macOS Keychain or encrypted with Windows DPAPI for the current OS user.
 
 ## Running
 

@@ -156,6 +156,90 @@ function authStartUrl(deviceId, challenge) {
   return url.toString();
 }
 
+function callbackCode(callbackUrl) {
+  let callback;
+  try {
+    callback = new URL(callbackUrl);
+  } catch {
+    return null;
+  }
+  if (callback.protocol !== 'jacq:' || callback.hostname !== 'callback') return null;
+  const authError = callback.searchParams.get('error');
+  if (authError) {
+    throw new Error(authError === 'access_denied' ? 'Login was denied' : `Login failed: ${authError}`);
+  }
+  const code = callback.searchParams.get('code');
+  if (!code) throw new Error('The Jacq callback contained no authorization code');
+  return code;
+}
+
+/**
+ * Accept the useful result from several browser copy workflows. In addition to
+ * the literal callback, this handles URL-encoded callbacks, JSON copied from a
+ * network response, a bare code, and text surrounding any of those forms.
+ */
+export function parseLoginResult(input) {
+  const raw = String(input || '').trim();
+  if (!raw) throw new Error('No authorization result was pasted');
+
+  try {
+    const page = new URL(raw);
+    if (page.protocol === 'https:' && page.hostname === 'app.relace.ai' && page.pathname === '/auth/device') {
+      throw new Error(
+        'That is the approval-page URL, not its authorization result. '
+        + 'After approving, copy the jacq://callback?code=... target or its code.'
+      );
+    }
+  } catch (error) {
+    if (!(error instanceof TypeError)) throw error;
+  }
+
+  try {
+    const value = JSON.parse(raw);
+    const code = value?.code || value?.authorization_code || value?.authorizationCode;
+    if (typeof code === 'string' && code) return code;
+    const callback = value?.callback || value?.callback_url || value?.url;
+    if (typeof callback === 'string') {
+      const parsed = callbackCode(callback);
+      if (parsed) return parsed;
+    }
+  } catch (error) {
+    if (error instanceof SyntaxError) {
+      // The common case is not JSON; continue with URL and text extraction.
+    } else {
+      throw error;
+    }
+  }
+
+  const candidates = [raw];
+  let decoded = raw;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const next = decodeURIComponent(decoded);
+      if (next === decoded) break;
+      decoded = next;
+      candidates.push(decoded);
+    } catch {
+      break;
+    }
+  }
+
+  for (const candidate of candidates) {
+    const direct = callbackCode(candidate);
+    if (direct) return direct;
+    const embedded = candidate.match(/jacq:\/\/callback(?:[/?#][^\s"'<>]*)?/i)?.[0];
+    if (embedded) {
+      const parsed = callbackCode(embedded.replace(/[),.;]+$/, ''));
+      if (parsed) return parsed;
+    }
+    const labelled = candidate.match(/(?:authorization[_ -]?code|\bcode)\s*[:=]\s*["']?([A-Za-z0-9._~-]{8,2048})/i)?.[1];
+    if (labelled) return labelled;
+  }
+
+  if (/^[A-Za-z0-9._~-]{8,2048}$/.test(raw)) return raw;
+  throw new Error('Could not find an authorization code in the pasted value');
+}
+
 function openBrowser(url) {
   if (HAS_WINDOWS_HOST) {
     const p = spawn('rundll32.exe', ['url.dll,FileProtocolHandler', url], {
@@ -416,43 +500,42 @@ async function probeToken(token) {
   return await response.json();
 }
 
-export async function login({ manual = false } = {}) {
+export async function login({ native = false, browser = false } = {}) {
   const deviceId = ensureDeviceId();
   const { verifier, challenge } = createPkcePair();
   const startUrl = authStartUrl(deviceId, challenge);
   const flowId = crypto.randomUUID();
   let restoreProtocol = null;
   let callbackUrl;
+  let code;
 
   try {
-    if (HAS_AUTOMATIC_PROTOCOL && !manual) {
+    if (native) {
+      if (!HAS_AUTOMATIC_PROTOCOL) {
+        throw new Error('The native callback helper is only available on macOS, Windows, and WSL');
+      }
       restoreProtocol = installTemporaryProtocol(flowId);
       try { fs.unlinkSync(callbackFile(flowId)); } catch {}
       console.log('Opening your browser for Jacq sign-in…');
       openBrowser(startUrl);
       callbackUrl = await waitForCallback(flowId, LOGIN_TIMEOUT_MS);
+      code = parseLoginResult(callbackUrl);
     } else {
-      console.log('\nOpen this URL and complete sign-in:\n');
+      console.log('\nOpen this URL in any browser and approve the Jacq login:\n');
       console.log(startUrl);
-      if (!manual) openBrowser(startUrl);
-      console.log('\nIf the browser cannot open jacq://callback, copy that entire callback URL.');
-      callbackUrl = await readLine('Paste the jacq://callback?... URL here: ');
+      if (browser) openBrowser(startUrl);
+      console.log([
+        '',
+        'After approval, Relace will target jacq://callback?code=....',
+        'Paste that callback, its URL-encoded form, copied JSON, or just the code.',
+        'The original https://app.relace.ai/auth/device?... URL is not the result.',
+      ].join('\n'));
+      const pasted = await readLine('Authorization result: ');
+      code = parseLoginResult(pasted);
     }
   } finally {
     restoreProtocol?.();
   }
-
-  const callback = new URL(callbackUrl);
-  if (callback.protocol === 'https:' && callback.hostname === 'app.relace.ai') {
-    throw new Error('That is the browser authorization page, not the final jacq://callback?code=... URL');
-  }
-  if (callback.protocol !== 'jacq:' || callback.hostname !== 'callback') {
-    throw new Error('Invalid callback URL; it must begin with jacq://callback?code=');
-  }
-  const authError = callback.searchParams.get('error');
-  if (authError) throw new Error(authError === 'access_denied' ? 'Login was denied' : `Login failed: ${authError}`);
-  const code = callback.searchParams.get('code');
-  if (!code) throw new Error('Callback URL contained no authorization code');
 
   const token = await exchangeCode({ code, verifier, deviceId });
   const session = await probeToken(token);
@@ -467,7 +550,10 @@ async function main() {
     return;
   }
   if (command === 'login') {
-    const session = await login({ manual: process.argv.includes('--manual') });
+    const session = await login({
+      native: process.argv.includes('--native'),
+      browser: process.argv.includes('--browser'),
+    });
     const label = session?.user?.email || session?.user?.name || session?.user?.id || 'account';
     console.log(`Signed in to Jacq as ${label}. Token stored for the current OS user.`);
     return;
@@ -479,7 +565,7 @@ async function main() {
     console.log(JSON.stringify(session, null, 2));
     return;
   }
-  console.log('Usage: node auth.mjs login [--manual] | status');
+  console.log('Usage: node auth.mjs login [--browser | --native] | status');
 }
 
 const isMain = process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
